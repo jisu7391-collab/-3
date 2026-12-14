@@ -1,0 +1,20 @@
+# Render Blueprint — 꼬미 AI 비서 서버 (무료 Web Service, Docker)
+# 사용법: 이 파일이 있는 저장소 루트(서버 코드 루트)를 Render 에 연결하면 서비스가 자동 생성됩니다.
+services:
+  - type: web
+    name: kkomi-server
+    runtime: docker
+    plan: free
+    region: singapore
+    dockerfilePath: ./Dockerfile
+    healthCheckPath: /health
+    autoDeploy: true
+    envVars:
+      # 값은 Render 대시보드에서 직접 입력(Sync: false) — 저장소에 비밀값을 두지 않습니다.
+      - key: GEMINI_API_KEY
+        sync: false
+      - key: ADMIN_KEY
+        sync: false
+      - key: GOOGLE_PLAY_PACKAGE_NAME
+        value: com.kkomi.assistant
+      # 무료 인스턴스는 디스크가 휘발성이라 DB 를 /tmp 에 둡니다(재시작 시 초기화).
