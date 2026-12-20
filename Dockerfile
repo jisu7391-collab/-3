@@ -3,7 +3,11 @@ FROM python:3.12-slim
 WORKDIR /app
 
 COPY requirements.txt /app/requirements.txt
-RUN pip install --no-cache-dir -r /app/requirements.txt \
+# python:3.12-slim 에는 libatomic1 이 없어 playwright 드라이버(node)가 실행되지 않는다.
+# chromium 시스템 라이브러리(의존성)는 playwright install --with-deps 가 설치한다.
+RUN apt-get update && apt-get install -y --no-install-recommends libatomic1 ca-certificates \
+    && rm -rf /var/lib/apt/lists/* \
+    && pip install --no-cache-dir -r /app/requirements.txt \
     && python -m playwright install --with-deps chromium
 
 COPY kkomi_db.py /app/kkomi_db.py

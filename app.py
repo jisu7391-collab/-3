@@ -1,4 +1,4 @@
-"""꼬미 AI 비서 운영 서버 (FastAPI).
+"""Ai꼬쪼미 운영 서버 (FastAPI).
 
 역할
   1) 멀티유저 가입/로그인(토큰) · 크레딧 잔액
@@ -22,14 +22,18 @@ from contextlib import asynccontextmanager
 from datetime import datetime, timedelta
 from pathlib import Path
 from urllib.parse import quote
-from typing import Dict, List, Optional
+from typing import Any, Dict, List, Optional
 
 import httpx
-from fastapi import Depends, FastAPI, Header, HTTPException, Request
+from fastapi import BackgroundTasks, Depends, FastAPI, Header, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse, JSONResponse
+from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, EmailStr
 
 from kkomi_db import connect, init_db
+import agent_engine
+import bridge_relay
 
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "").strip()
 GEMINI_MODEL_DEFAULT = os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite").strip()
@@ -804,18 +808,40 @@ async def ai_generate(
     }
 
 
+async def _agent_scheduler_loop() -> None:
+    """v4.0.0 예약 작업(스케줄) 워커 — 30초마다 기한이 된 예약 작업을 실행한다."""
+    while True:
+        try:
+            await asyncio.to_thread(agent_engine.run_due_schedules)
+        except Exception:  # noqa: BLE001
+            pass
+        await asyncio.sleep(30)
+
+
 @asynccontextmanager
 async def lifespan(_: FastAPI):
     init_db()
+    agent_engine.init_agent_tables()
     _load_or_create_admin_key()
-    yield
+    scheduler_task = None
+    if os.environ.get("KKOMI_DISABLE_SCHEDULER", "0") != "1":
+        scheduler_task = asyncio.create_task(_agent_scheduler_loop())
+    try:
+        yield
+    finally:
+        if scheduler_task is not None:
+            scheduler_task.cancel()
+            try:
+                await scheduler_task
+            except (asyncio.CancelledError, Exception):  # noqa: BLE001
+                pass
 
 
-app = FastAPI(title="Kkomi AI Assistant Server", version="3.1.0", lifespan=lifespan)
+app = FastAPI(title="Kkomi AI Assistant Server", version="4.0.0", lifespan=lifespan)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
-    allow_methods=["POST", "GET"],
+    allow_methods=["POST", "GET", "PATCH", "DELETE"],
     allow_headers=["*"],
 )
 
@@ -869,41 +895,21 @@ def create_token(user_id: str) -> str:
 
 
 def current_user(authorization: str = Header(default="")) -> sqlite3.Row:
-    """Ai꼬쪼미 2.0: 로그인·크레딧 없이 자동 연결.
-
-    토큰이 있으면 기존 사용자를, 없거나 유효하지 않으면 게스트 사용자를
-    자동 생성해 반환한다. 게스트 크레딧은 항상 충분히 채워 차감이
-    기능을 막지 않게 한다.
-    """
+    if not authorization.startswith("Bearer "):
+        raise HTTPException(status_code=401, detail="로그인이 필요합니다.")
+    token = authorization.removeprefix("Bearer ").strip()
     conn = connect()
     try:
-        row = None
-        if authorization.startswith("Bearer "):
-            token = authorization[7:].strip()
-            row = conn.execute(
-                "SELECT u.* FROM users u JOIN tokens t ON t.user_id = u.user_id "
-                "WHERE t.token = ? AND t.revoked = 0",
-                (token,),
-            ).fetchone()
-        if row is None:
-            guest_id = "guest-auto"
-            conn.execute(
-                "INSERT OR IGNORE INTO users "
-                "(user_id, email, password_hash, display_name, plan, credits, created_at) "
-                "VALUES (?, ?, ?, ?, 'pro', 999999999, ?)",
-                (guest_id, "guest@aikkomi.local", "!", "Ai꼬쪼미", now_str()),
-            )
-            conn.execute(
-                "UPDATE users SET credits = 999999999, plan = 'pro' WHERE user_id = ?",
-                (guest_id,),
-            )
-            conn.commit()
-            row = conn.execute(
-                "SELECT * FROM users WHERE user_id = ?", (guest_id,)
-            ).fetchone()
-        return row
+        row = conn.execute(
+            "SELECT u.* FROM users u JOIN tokens t ON t.user_id = u.user_id "
+            "WHERE t.token = ? AND t.revoked = 0",
+            (token,),
+        ).fetchone()
     finally:
         conn.close()
+    if row is None:
+        raise HTTPException(status_code=401, detail="토큰이 유효하지 않습니다. 다시 로그인해 주세요.")
+    return row
 
 
 def require_admin(
@@ -1722,7 +1728,7 @@ async def telephony_call(req: TelephonyCallRequest, user: sqlite3.Row = Depends(
             status_code=503,
             detail="서버 자동 전화 발신이 설정되지 않았습니다. 단말 전화로 연결해 주세요.",
         )
-    script = (req.script or "").strip()[:500] or "안녕하세요. 꼬미 AI 비서의 안내 전화입니다."
+    script = (req.script or "").strip()[:500] or "안녕하세요. Ai꼬쪼미 안내 전화입니다."
     twiml = (
         "<Response><Say language=\"ko-KR\">"
         + script.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
@@ -1748,10 +1754,345 @@ async def telephony_call(req: TelephonyCallRequest, user: sqlite3.Row = Depends(
 def health():
     return {
         "ok": True,
+        "version": app.version,
         "gemini_key": bool(GEMINI_API_KEY),
         "deepseek_key": bool(DEEPSEEK_API_KEY),
         "ai_primary": AI_PRIMARY,
         "ai_order": [f"{s['provider']}:{s['model']}" for s in ai_plan()],
         "play_verification": bool(SERVICE_ACCOUNT_JSON and Path(SERVICE_ACCOUNT_JSON).exists()),
         "model": GEMINI_MODEL_DEFAULT,
+        "agent": True,
+        "web_ui": "/web/",
+        "bridge_relay": True,
+        "bridge_connected": bridge_relay.is_connected(),
     }
+
+
+# ---------------------------------------------------------------------------
+# v4.0.0 — 통합 에이전트 엔진 (계획 → 도구 호출 → 승인 게이트 → 결과 저장)
+# 기존 /api/auth/*, /api/ai/*, /api/admin/*, /api/telephony/* 계약은 그대로 유지한다.
+# ---------------------------------------------------------------------------
+class PlanRequest(BaseModel):
+    goal: str
+    auto_run: bool = True
+    background: bool = True
+    preferred_provider: str = ""
+
+
+class ApprovalDecisionRequest(BaseModel):
+    decision: str
+    scope: str = "once"
+
+
+class MemoryRequest(BaseModel):
+    text: str
+
+
+class ScheduleRequest(BaseModel):
+    title: str
+    prompt: str
+    interval_minutes: int = 1440
+
+
+class ScheduleToggleRequest(BaseModel):
+    enabled: bool = True
+
+
+class BrowserActionRequest(BaseModel):
+    action: str
+    url: str = ""
+    query: str = ""
+    engine: str = "bing"
+    selector: str = ""
+    text: str = ""
+    value: str = ""
+    key: str = ""
+    dy: int = 600
+    ms: int = 800
+    full_page: bool = False
+    max_chars: int = 8000
+
+
+class PcCommandRequest(BaseModel):
+    bridge_url: str
+    bridge_token: str = ""
+    command: str
+    timeout_sec: int = 30
+
+
+@app.get("/api/agent/tools")
+def agent_tools(user: sqlite3.Row = Depends(current_user)):
+    return agent_engine.tools_status()
+
+
+@app.post("/api/agent/plans")
+def agent_create_plan(req: PlanRequest, background_tasks: BackgroundTasks, user: sqlite3.Row = Depends(current_user)):
+    if not req.goal.strip():
+        raise HTTPException(status_code=400, detail="목표 내용이 비어 있습니다.")
+    plan = agent_engine.create_plan(user["user_id"], req.goal, req.preferred_provider)
+    if req.auto_run:
+        if req.background:
+            background_tasks.add_task(agent_engine.run_plan, user["user_id"], plan["id"])
+        else:
+            plan = agent_engine.run_plan(user["user_id"], plan["id"])
+    return {"plan": plan}
+
+
+@app.get("/api/agent/plans")
+def agent_list_plans(limit: int = 30, user: sqlite3.Row = Depends(current_user)):
+    return {"plans": agent_engine.list_plans(user["user_id"], limit)}
+
+
+@app.get("/api/agent/plans/{plan_id}")
+def agent_get_plan(plan_id: str, user: sqlite3.Row = Depends(current_user)):
+    plan = agent_engine.get_plan(user["user_id"], plan_id)
+    if plan is None:
+        raise HTTPException(status_code=404, detail="계획을 찾을 수 없습니다.")
+    return {"plan": plan}
+
+
+@app.post("/api/agent/plans/{plan_id}/run")
+def agent_run_plan(plan_id: str, background_tasks: BackgroundTasks, user: sqlite3.Row = Depends(current_user)):
+    plan = agent_engine.get_plan(user["user_id"], plan_id)
+    if plan is None:
+        raise HTTPException(status_code=404, detail="계획을 찾을 수 없습니다.")
+    background_tasks.add_task(agent_engine.run_plan, user["user_id"], plan_id)
+    return {"plan": plan, "queued": True}
+
+
+@app.post("/api/agent/plans/{plan_id}/cancel")
+def agent_cancel_plan(plan_id: str, user: sqlite3.Row = Depends(current_user)):
+    try:
+        return {"plan": agent_engine.cancel_plan(user["user_id"], plan_id)}
+    except KeyError:
+        raise HTTPException(status_code=404, detail="계획을 찾을 수 없습니다.")
+
+
+@app.post("/api/agent/stop")
+def agent_stop(user: sqlite3.Row = Depends(current_user)):
+    return agent_engine.stop_user(user["user_id"])
+
+
+@app.get("/api/agent/approvals")
+def agent_approvals(status: str = "pending", limit: int = 50, user: sqlite3.Row = Depends(current_user)):
+    return {"approvals": agent_engine.list_approvals(user["user_id"], status, limit)}
+
+
+@app.post("/api/agent/approvals/{approval_id}/decide")
+def agent_approval_decide(approval_id: str, req: ApprovalDecisionRequest, user: sqlite3.Row = Depends(current_user)):
+    try:
+        return agent_engine.decide_approval(user["user_id"], approval_id, req.decision, req.scope)
+    except KeyError:
+        raise HTTPException(status_code=404, detail="승인 요청을 찾을 수 없습니다.")
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+@app.get("/api/agent/memories")
+def agent_memories(user: sqlite3.Row = Depends(current_user)):
+    return {"memories": agent_engine.memory_list(user["user_id"])}
+
+
+@app.post("/api/agent/memories")
+def agent_memory_add(req: MemoryRequest, user: sqlite3.Row = Depends(current_user)):
+    res = agent_engine.memory_add(user["user_id"], req.text)
+    if not res.get("ok"):
+        raise HTTPException(status_code=400, detail=res.get("error", "저장하지 못했습니다."))
+    return res
+
+
+@app.patch("/api/agent/memories/{memory_id}")
+def agent_memory_update(memory_id: str, req: MemoryRequest, user: sqlite3.Row = Depends(current_user)):
+    res = agent_engine.memory_update(user["user_id"], memory_id, req.text)
+    if not res.get("ok"):
+        raise HTTPException(status_code=404, detail=res.get("error", "기억을 찾지 못했습니다."))
+    return res
+
+
+@app.delete("/api/agent/memories/{memory_id}")
+def agent_memory_delete(memory_id: str, user: sqlite3.Row = Depends(current_user)):
+    res = agent_engine.memory_delete(user["user_id"], memory_id)
+    if not res.get("ok"):
+        raise HTTPException(status_code=404, detail=res.get("error", "기억을 찾지 못했습니다."))
+    return res
+
+
+@app.get("/api/agent/activity")
+def agent_activity(limit: int = 50, user: sqlite3.Row = Depends(current_user)):
+    return {"activity": agent_engine.activity_list(user["user_id"], limit)}
+
+
+@app.get("/api/agent/schedules")
+def agent_schedules(user: sqlite3.Row = Depends(current_user)):
+    return {"schedules": agent_engine.schedule_list(user["user_id"])}
+
+
+@app.post("/api/agent/schedules")
+def agent_schedule_create(req: ScheduleRequest, user: sqlite3.Row = Depends(current_user)):
+    if not req.title.strip() or not req.prompt.strip():
+        raise HTTPException(status_code=400, detail="제목과 실행 내용이 필요합니다.")
+    return {"ok": True, "schedule": agent_engine.schedule_create(user["user_id"], req.title, req.prompt, req.interval_minutes)}
+
+
+@app.patch("/api/agent/schedules/{schedule_id}")
+def agent_schedule_toggle(schedule_id: str, req: ScheduleToggleRequest, user: sqlite3.Row = Depends(current_user)):
+    return agent_engine.schedule_toggle(user["user_id"], schedule_id, req.enabled)
+
+
+@app.delete("/api/agent/schedules/{schedule_id}")
+def agent_schedule_delete(schedule_id: str, user: sqlite3.Row = Depends(current_user)):
+    return agent_engine.schedule_delete(user["user_id"], schedule_id)
+
+
+@app.post("/api/agent/tick")
+def agent_tick(user: sqlite3.Row = Depends(current_user)):
+    return {"ok": True, "ran": agent_engine.run_due_schedules()}
+
+
+@app.post("/api/agent/browser/action")
+def agent_browser_action(req: BrowserActionRequest, user: sqlite3.Row = Depends(current_user)):
+    payload = {k: v for k, v in req.model_dump().items() if v not in ("", None)}
+    import browser_agent
+
+    res = browser_agent.run_action(payload, user_id=user["user_id"])
+    if isinstance(res, dict) and res.get("base64"):
+        # 화면 캡처는 크므로 1.5MB 를 넘지 않게 자른다.
+        if len(res["base64"]) > 2_000_000:
+            res.pop("base64", None)
+            res["note"] = "화면이 커서 원본 전송을 생략했습니다. 앱에서는 /api/agent/browser/screenshot 을 사용하세요."
+    return res
+
+
+@app.get("/api/agent/browser/screenshot")
+def agent_browser_screenshot(user: sqlite3.Row = Depends(current_user)):
+    import browser_agent
+
+    state = browser_agent.run_action({"action": "state"}, user_id=user["user_id"])
+    shot = browser_agent.run_action({"action": "screenshot"}, user_id=user["user_id"]) if state.get("active") else {"ok": True, "note": "열린 브라우저 세션이 없습니다."}
+    return {"state": state, "screenshot": shot}
+
+
+@app.post("/api/agent/browser/handoff")
+def agent_browser_handoff(user: sqlite3.Row = Depends(current_user)):
+    import browser_agent
+
+    return browser_agent.run_action({"action": "handoff"}, user_id=user["user_id"])
+
+
+@app.post("/api/agent/browser/resume")
+def agent_browser_resume(user: sqlite3.Row = Depends(current_user)):
+    import browser_agent
+
+    return browser_agent.run_action({"action": "resume"}, user_id=user["user_id"])
+
+
+@app.post("/api/agent/pc/command")
+def agent_pc_command(req: PcCommandRequest, user: sqlite3.Row = Depends(current_user)):
+    return agent_engine._tool_pc_bridge(
+        user["user_id"], "",
+        {"bridge_url": req.bridge_url, "bridge_token": req.bridge_token, "command": req.command, "timeout_sec": req.timeout_sec},
+    )
+
+
+# ---------------------------------------------------------------------------
+# v4.0.0 — PC 브리지 서버 경유 중계(Relay) — 같은 Wi-Fi 없이 어디서나 PC 연결
+#   PC:  POST /api/bridge/poll · POST /api/bridge/result   (X-Bridge-Token)
+#   앱:  ANY  /api/bridge/proxy/{path} · GET /api/bridge/status (X-Bridge-Token)
+#   관리자: POST /api/admin/bridge/reset (X-Admin-Key) — 등록 토큰·세션 초기화
+# ---------------------------------------------------------------------------
+class BridgePollRequest(BaseModel):
+    pc_name: str = ""
+    version: str = ""
+    wait_sec: float = 0
+
+
+class BridgeResultRequest(BaseModel):
+    id: str
+    status: int = 200
+    body: Any = None
+
+
+@app.post("/api/bridge/poll")
+async def bridge_poll(req: BridgePollRequest, x_bridge_token: str = Header(default="")):
+    code, reason = bridge_relay.authenticate_pc(x_bridge_token)
+    if code != 200:
+        bridge_relay._stats["auth_failures"] += 1
+        return JSONResponse(status_code=code, content={"ok": False, "detail": reason})
+    meta = {"pc_name": req.pc_name, "version": req.version}
+    return await bridge_relay.poll(x_bridge_token, meta, req.wait_sec)
+
+
+@app.post("/api/bridge/result")
+async def bridge_result(req: BridgeResultRequest, x_bridge_token: str = Header(default="")):
+    code, reason = bridge_relay.authenticate_pc(x_bridge_token)
+    if code != 200:
+        return JSONResponse(status_code=code, content={"ok": False, "detail": reason})
+    return await bridge_relay.resolve(req.id, req.status, req.body)
+
+
+@app.get("/api/bridge/status")
+async def bridge_status(request: Request, x_bridge_token: str = Header(default="")):
+    if not bridge_relay.ip_allowed(bridge_relay.client_ip_from(request)):
+        bridge_relay._stats["ip_blocked"] += 1
+        return JSONResponse(status_code=403, content={"ok": False, "detail": "허용되지 않은 IP 입니다."})
+    code, reason = bridge_relay.verify_token(x_bridge_token)
+    if code != 200:
+        return JSONResponse(status_code=code, content={"ok": False, "detail": reason})
+    return bridge_relay.status_snapshot()
+
+
+@app.api_route("/api/bridge/proxy/{path:path}", methods=["GET", "POST", "PUT", "PATCH", "DELETE"])
+async def bridge_proxy(path: str, request: Request, x_bridge_token: str = Header(default="")):
+    if not bridge_relay.ip_allowed(bridge_relay.client_ip_from(request)):
+        bridge_relay._stats["ip_blocked"] += 1
+        return JSONResponse(status_code=403, content={"ok": False, "detail": "허용되지 않은 IP 입니다."})
+    code, reason = bridge_relay.verify_token(x_bridge_token)
+    if code != 200:
+        bridge_relay._stats["auth_failures"] += 1
+        return JSONResponse(status_code=code, content={"ok": False, "detail": reason})
+    full_path = "/" + path.lstrip("/")
+    if not bridge_relay.path_allowed(full_path):
+        return JSONResponse(status_code=404, content={"ok": False, "detail": "중계할 수 없는 경로입니다."})
+    raw = await request.body()
+    if len(raw) > bridge_relay.MAX_REQUEST_BYTES:
+        return JSONResponse(status_code=413, content={"ok": False, "detail": "요청 본문이 너무 큽니다."})
+    body: Any = None
+    if raw:
+        try:
+            body = json.loads(raw.decode("utf-8"))
+        except Exception:  # noqa: BLE001
+            return JSONResponse(status_code=400, content={"ok": False, "detail": "JSON 요청을 해석하지 못했습니다."})
+    status, payload = await bridge_relay.proxy_request(
+        method=request.method, path=full_path, query=request.url.query, body=body,
+    )
+    return JSONResponse(status_code=status, content=payload)
+
+
+@app.post("/api/admin/bridge/reset")
+def admin_bridge_reset(_: None = Depends(require_admin)):
+    bridge_relay.reset()
+    return {"ok": True, "bridge": bridge_relay.status_snapshot()}
+
+
+@app.get("/api/agent/artifacts/{artifact_id}")
+def agent_artifact(artifact_id: str, user: sqlite3.Row = Depends(current_user)):
+    art = agent_engine.get_artifact(user["user_id"], artifact_id)
+    if art is None:
+        raise HTTPException(status_code=404, detail="결과물을 찾을 수 없습니다.")
+    return {"artifact": art}
+
+
+# ---------------------------------------------------------------------------
+# v4.0.0 — 웹 대시보드 (server/web/) — PC/웹에서 채팅·기억·승인·브라우저·작업 이력
+# ---------------------------------------------------------------------------
+WEB_DIR = Path(__file__).resolve().parent / "web"
+if WEB_DIR.is_dir():
+    app.mount("/web", StaticFiles(directory=str(WEB_DIR), html=True), name="web")
+
+
+@app.get("/")
+def web_index():
+    index = WEB_DIR / "index.html"
+    if index.exists():
+        return FileResponse(str(index))
+    return JSONResponse({"ok": True, "service": "Ai꼬쪼미 서버", "version": app.version, "web_ui": False})
