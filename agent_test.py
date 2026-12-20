@@ -145,9 +145,20 @@ def test_api() -> None:
         check("agent tools endpoint", r.status_code == 200 and "browser" in tools and "payment" in tools["gated"], tools.get("gated"))
         check("agent tools browser available", tools.get("browser", {}).get("available") is True, tools.get("browser"))
 
-        # 인증 없음 → 401
+        # 인증 없음 → Ai꼬쪼미 2.0 게스트 자동 연결(401 대신 게스트 생성, 기능 차단 없음)
         r = client.get("/api/agent/memories")
-        check("agent requires auth", r.status_code == 401)
+        check("agent guest auto connect", r.status_code == 200 and isinstance(r.json().get("memories"), list), r.status_code)
+        r_guest_me = client.get("/api/me")
+        check(
+            "agent guest user has unlimited credits",
+            r_guest_me.status_code == 200
+            and r_guest_me.json().get("user_id") == server.GUEST_USER_ID
+            and int(r_guest_me.json().get("credits") or 0) >= server.GUEST_CREDITS,
+            str(r_guest_me.json())[:160],
+        )
+        # 관리자 API 는 게스트 자동 연결과 무관하게 관리자 키 필수
+        r_admin_nokey = client.get("/api/admin/status")
+        check("admin still requires key with guest auto connect", r_admin_nokey.status_code == 401, r_admin_nokey.status_code)
 
         # ---- 기억 CRUD ----
         r = client.post("/api/agent/memories", headers=ha, json={"text": "나는 아메리카노를 좋아한다"})

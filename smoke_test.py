@@ -442,7 +442,57 @@ with TestClient(server.app) as c3:
     check("ai providers auto fallback flag", prov.get("auto_fallback") is True and bool(prov.get("active")), str(prov.get("active")))
     check("ai providers hide secrets", "sk-" not in r_prov.text and "key" not in r_prov.text.lower().replace("key 없음", "").replace("키", ""), r_prov.text[:120])
     r_prov_unauth = c3.get("/api/ai/providers")
-    check("ai providers requires login", r_prov_unauth.status_code == 401, str(r_prov_unauth.status_code))
+    check(
+        "ai providers guest auto connect",
+        r_prov_unauth.status_code == 200 and isinstance(r_prov_unauth.json().get("providers"), list),
+        str(r_prov_unauth.status_code),
+    )
+
+    # ---------- Ai꼬쪼미 2.0: 로그인·크레딧 없이 게스트 자동 연결 ----------
+    r_me_guest = c3.get("/api/me")
+    me_guest = r_me_guest.json() if r_me_guest.status_code == 200 else {}
+    check(
+        "guest auto created on /api/me",
+        r_me_guest.status_code == 200
+        and me_guest.get("user_id") == server.GUEST_USER_ID
+        and me_guest.get("plan") == "pro"
+        and int(me_guest.get("credits") or 0) >= server.GUEST_CREDITS,
+        str(me_guest)[:160],
+    )
+    r_bad_token = c3.get("/api/me", headers={"Authorization": "Bearer not-a-real-token"})
+    check(
+        "invalid token falls back to guest",
+        r_bad_token.status_code == 200 and r_bad_token.json().get("user_id") == server.GUEST_USER_ID,
+        str(r_bad_token.status_code),
+    )
+
+    # 게스트도 크레딧 차단 없이 AI 호출 200 (가짜 AI 응답으로 서버 키는 안 씀)
+    async def fake_ai_guest(*a, **k):
+        return {
+            "ok": True, "text": "게스트 응답", "sources": [], "model": "m", "provider": "deepseek",
+            "thinking": "", "fallback": False, "reasoning_note": "", "tried": [],
+            "attempts": 1, "tokens_in": 2, "tokens_out": 2, "detail": "",
+        }
+
+    orig_ai_guest = server.ai_generate
+    server.ai_generate = fake_ai_guest
+    try:
+        g_guest = c3.post("/api/ai/generate", json={"prompt": "안녕", "idempotency_key": "guest-ai-key-1"})
+    finally:
+        server.ai_generate = orig_ai_guest
+    check(
+        "guest ai generate 200 without login",
+        g_guest.status_code == 200 and g_guest.json().get("reply") == "게스트 응답",
+        str(g_guest.status_code) + " " + g_guest.text[:120],
+    )
+    check(
+        "guest keeps unlimited credits after charge",
+        g_guest.status_code == 200 and int(g_guest.json().get("credits_left") or 0) >= server.GUEST_CREDITS - 100,
+        str(g_guest.json().get("credits_left")),
+    )
+    # 게스트 연결 후에도 관리자 API 는 키 없이 차단되어야 한다
+    r_admin_after_guest = c3.get("/api/admin/status")
+    check("admin still requires key after guest connect", r_admin_after_guest.status_code == 401, str(r_admin_after_guest.status_code))
 
     # 우선 공급자(preferred_provider)가 응답 공급자 선택에 반영되는지 — 가짜 ai_generate 로 순서만 확인
     seen_plans = []

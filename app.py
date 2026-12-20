@@ -894,22 +894,61 @@ def create_token(user_id: str) -> str:
     return token
 
 
+# ----------------------------------------------------------------------------
+# Ai꼬쪼미 2.0 — 로그인·크레딧 없이 자동 연결(게스트 자동 생성)
+#   bf598d3 의 게스트 자동 연결 기능만 v4.0.0 서버에 안전하게 통합한 것.
+#   · 일반 사용자 엔드포인트: 토큰이 없거나 유효하지 않으면 게스트 계정을 자동 생성해 반환
+#   · 게스트 크레딧은 항상 충분히 채워 크레딧 때문에 기능이 막히지 않게 한다
+#   · 관리자(/api/admin/*)는 require_admin(X-Admin-Key) 그대로 필수
+#   · PC 브리지 중계(/api/bridge/*)는 X-Bridge-Token 규칙 그대로 유지
+# ----------------------------------------------------------------------------
+GUEST_USER_ID = "guest-auto"
+GUEST_EMAIL = "guest@aikkomi.local"
+GUEST_DISPLAY_NAME = "Ai꼬쪼미"
+GUEST_CREDITS = 999_999_999
+
+
+def _ensure_guest_user(conn: sqlite3.Connection) -> sqlite3.Row:
+    """게스트 계정을 자동 생성하고 크레딧·플랜 제한을 풀어 둔 행을 돌려준다."""
+    row = conn.execute("SELECT * FROM users WHERE user_id = ?", (GUEST_USER_ID,)).fetchone()
+    if row is not None and row["plan"] == "pro" and int(row["credits"] or 0) >= GUEST_CREDITS:
+        return row
+    conn.execute(
+        "INSERT OR IGNORE INTO users "
+        "(user_id, email, password_hash, display_name, plan, credits, created_at) "
+        "VALUES (?, ?, '!', ?, 'pro', ?, ?)",
+        (GUEST_USER_ID, GUEST_EMAIL, GUEST_DISPLAY_NAME, GUEST_CREDITS, now_str()),
+    )
+    conn.execute(
+        "UPDATE users SET credits = ?, plan = 'pro' WHERE user_id = ?",
+        (GUEST_CREDITS, GUEST_USER_ID),
+    )
+    conn.commit()
+    row = conn.execute("SELECT * FROM users WHERE user_id = ?", (GUEST_USER_ID,)).fetchone()
+    if row is None:  # pragma: no cover - 이메일 충돌 같은 예외 상황 방어
+        row = conn.execute("SELECT * FROM users WHERE email = ?", (GUEST_EMAIL,)).fetchone()
+    if row is None:  # pragma: no cover
+        raise HTTPException(status_code=503, detail="게스트 연결을 준비하지 못했습니다. 잠시 뒤 다시 시도해 주세요.")
+    return row
+
+
 def current_user(authorization: str = Header(default="")) -> sqlite3.Row:
-    if not authorization.startswith("Bearer "):
-        raise HTTPException(status_code=401, detail="로그인이 필요합니다.")
-    token = authorization.removeprefix("Bearer ").strip()
+    """토큰이 있으면 기존 사용자를, 없거나 유효하지 않으면 게스트를 자동 연결한다."""
+    token = authorization.removeprefix("Bearer ").strip() if authorization.startswith("Bearer ") else ""
     conn = connect()
     try:
-        row = conn.execute(
-            "SELECT u.* FROM users u JOIN tokens t ON t.user_id = u.user_id "
-            "WHERE t.token = ? AND t.revoked = 0",
-            (token,),
-        ).fetchone()
+        row = None
+        if token:
+            row = conn.execute(
+                "SELECT u.* FROM users u JOIN tokens t ON t.user_id = u.user_id "
+                "WHERE t.token = ? AND t.revoked = 0",
+                (token,),
+            ).fetchone()
+        if row is None:
+            row = _ensure_guest_user(conn)
+        return row
     finally:
         conn.close()
-    if row is None:
-        raise HTTPException(status_code=401, detail="토큰이 유효하지 않습니다. 다시 로그인해 주세요.")
-    return row
 
 
 def require_admin(

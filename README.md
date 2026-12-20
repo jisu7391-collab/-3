@@ -266,5 +266,13 @@ AI 전환이나 재시도 중에 **예약·문자·이메일·캘린더·원격 
 - 실제 결제·예약·메일은 `KKOMI_PAYMENT_ENDPOINT` / `KKOMI_BOOKING_ENDPOINT` / `SMTP_HOST` 가 없으면 `not_configured` 를 돌려줍니다(가짜 성공 없음).
 - 브라우저 세션은 사용자별로 분리되며 최대 4개까지 동시에 엽니다. 사설 IP·메타데이터 주소·자격증명 URL 은 차단합니다(`KKOMI_BROWSER_ALLOW_LOCAL=1` 은 로컬 테스트 전용).
 - `/health` 응답에 `version: "4.0.0"`, `agent: true`, `web_ui: "/web/"` 가 추가되었습니다.
-- 테스트: `python3 agent_test.py`(104), `python3 browser_agent_test.py`(40, Playwright Chromium 필요), `python3 smoke_test.py`(기존 호환).
+- 테스트: `python3 agent_test.py`(106), `python3 browser_agent_test.py`(40, Playwright Chromium 필요), `python3 smoke_test.py`(기존 호환, 89), `python3 bridge_relay_test.py`(59).
 - Dockerfile 은 `playwright install --with-deps chromium` 을 포함합니다(무료 소형 플랜에서는 메모리가 부족할 수 있음).
+
+## Ai꼬쪼미 2.0 — 로그인·크레딧 없이 자동 연결(게스트 자동 생성)
+
+- `Depends(current_user)` 를 쓰는 일반 API 는 `Authorization: Bearer <토큰>` 이 없거나 유효하지 않으면 401 대신 게스트 계정(`guest-auto`, 플랜 `pro`, 크레딧 `999999999`)을 자동 생성해 연결합니다.
+- 대상 예: `GET /api/me`, `GET /api/ai/providers`, `POST /api/ai/generate`, `/api/agent/*`, `/api/tasks`, `/api/telephony/*`, `/api/web/search`, `/api/shopping/compare`.
+- 게스트 크레딧은 요청 때마다 충분히 채워져 크레딧 부족(402)으로 기능이 막히지 않습니다. 서버 키 보호를 위한 분당 호출 제한(`RATE_LIMIT_PER_MIN`)·하루 호출 한도(`DAILY_CALL_LIMIT`)는 그대로 유지됩니다.
+- 관리자 API(`/api/admin/*`)는 기존처럼 `X-Admin-Key` 가 필수이며, PC 브리지 중계(`/api/bridge/*`)는 `X-Bridge-Token` 규칙을 그대로 유지합니다.
+- 주의: 서버 주소가 공개되어 있으므로 무인증 호출은 누구나 게스트로 서버의 AI 키를 사용할 수 있습니다. 운영 시 호출 한도·사용량을 확인하세요.
