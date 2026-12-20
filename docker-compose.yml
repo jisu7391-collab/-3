@@ -1,0 +1,14 @@
+services:
+  kkomi:
+    build: .
+    restart: unless-stopped
+    env_file:
+      - .env
+    ports:
+      - "8000:8000"
+    volumes:
+      - kkomi_data:/app/data
+      - ./secrets:/app/secrets:ro
+    # SQLite 파일을 볼륨에 두려면 아래처럼 DB 경로를 바꿔도 됩니다(기본은 /app/kkomi.db).
+volumes:
+  kkomi_data:

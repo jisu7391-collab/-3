@@ -1,0 +1,130 @@
+<!doctype html>
+<html lang="ko">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Ai꼬쪼미 웹 대시보드</title>
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+  <div class="bg-glow"></div>
+
+  <header class="topbar">
+    <div class="brand">
+      <span class="logo-dot"></span>
+      <div>
+        <h1>Ai꼬쪼미 <small>웹 대시보드</small></h1>
+        <p id="statusLine" class="muted">서버 연결 확인 중…</p>
+      </div>
+    </div>
+    <div id="accountBox" class="account hidden">
+      <span id="whoami"></span>
+      <span class="pill" id="creditPill">크레딧 -</span>
+      <button id="logoutBtn" class="ghost">로그아웃</button>
+    </div>
+  </header>
+
+  <main>
+    <section id="loginView" class="panel login">
+      <h2>서버 로그인</h2>
+      <p class="muted">회원가입은 무료이며 가입 시 체험 크레딧이 지급됩니다. AI 키는 서버에만 보관됩니다.</p>
+      <div class="tabs small" id="authTabs">
+        <button class="tab active" data-auth="login">로그인</button>
+        <button class="tab" data-auth="signup">회원가입</button>
+      </div>
+      <form id="authForm" autocomplete="off">
+        <label>이메일 <input id="authEmail" type="email" required placeholder="user@example.com"></label>
+        <label>비밀번호 <input id="authPassword" type="password" required minlength="8" placeholder="8자 이상"></label>
+        <label id="nameRow" class="hidden">표시 이름 <input id="authName" type="text" placeholder="비서가 부를 이름"></label>
+        <button type="submit" class="primary" id="authSubmit">로그인</button>
+        <p id="authError" class="error"></p>
+      </form>
+    </section>
+
+    <section id="appView" class="hidden">
+      <nav class="tabs" id="mainTabs">
+        <button class="tab active" data-view="chat">채팅</button>
+        <button class="tab" data-view="agent">에이전트</button>
+        <button class="tab" data-view="approvals">승인 대기함</button>
+        <button class="tab" data-view="memories">기억</button>
+        <button class="tab" data-view="browser">브라우저</button>
+        <button class="tab" data-view="tasks">작업 이력</button>
+      </nav>
+
+      <section id="view-chat" class="view panel">
+        <h2>채팅</h2>
+        <div id="chatLog" class="chat-log"></div>
+        <form id="chatForm" class="row">
+          <textarea id="chatInput" rows="2" placeholder="무엇이든 물어보세요"></textarea>
+          <button type="submit" class="primary">보내기</button>
+        </form>
+      </section>
+
+      <section id="view-agent" class="view panel hidden">
+        <h2>통합 에이전트</h2>
+        <p class="muted">목표를 적으면 서버가 계획을 세우고 도구(웹 검색·브라우저·기억·예약·승인 요청)를 호출합니다. 앱을 닫아도 서버에서 계속 진행됩니다.</p>
+        <form id="planForm">
+          <textarea id="planGoal" rows="2" placeholder="예: 인공지능 비서 기능을 검색해 정리해줘"></textarea>
+          <button type="submit" class="primary">계획 만들고 실행</button>
+        </form>
+        <div id="planResult"></div>
+        <h3>예약 작업</h3>
+        <form id="scheduleForm" class="row wrap">
+          <input id="schedTitle" placeholder="제목">
+          <input id="schedPrompt" placeholder="실행 내용">
+          <input id="schedMinutes" type="number" min="1" value="1440" class="num" title="주기(분)">
+          <button type="submit" class="ghost">등록</button>
+        </form>
+        <ul id="scheduleList" class="list"></ul>
+      </section>
+
+      <section id="view-approvals" class="view panel hidden">
+        <h2>승인 대기함</h2>
+        <p class="muted">결제·메일 발송·예약 확정·파일 삭제는 사용자 승인 후에만 실행됩니다.</p>
+        <div id="approvalList" class="cards"></div>
+      </section>
+
+      <section id="view-memories" class="view panel hidden">
+        <h2>장기 기억</h2>
+        <p class="muted">기억을 직접 조회·수정·삭제할 수 있습니다.</p>
+        <form id="memoryForm" class="row">
+          <input id="memoryInput" placeholder="새로 기억할 내용" maxlength="500">
+          <button type="submit" class="primary">추가</button>
+        </form>
+        <ul id="memoryList" class="list"></ul>
+      </section>
+
+      <section id="view-browser" class="view panel hidden">
+        <h2>브라우저 자동화</h2>
+        <div class="row wrap">
+          <input id="browserUrl" placeholder="https://example.com">
+          <button id="gotoBtn" class="primary">열기</button>
+          <input id="browserQuery" placeholder="검색어">
+          <button id="searchBtn" class="ghost">검색</button>
+        </div>
+        <div class="row wrap">
+          <button id="shotBtn" class="ghost">스크린샷</button>
+          <button id="textBtn" class="ghost">텍스트 추출</button>
+          <button id="handoffBtn" class="ghost">사용자 인계</button>
+          <button id="resumeBtn" class="ghost">에이전트 복귀</button>
+        </div>
+        <p id="browserState" class="muted"></p>
+        <div id="browserShot"></div>
+        <pre id="browserResult" class="output"></pre>
+      </section>
+
+      <section id="view-tasks" class="view panel hidden">
+        <h2>작업 이력</h2>
+        <div class="row between"><h3>계획</h3><button id="refreshPlans" class="ghost">새로고침</button></div>
+        <div id="planList" class="cards"></div>
+        <h3>활동 로그</h3>
+        <ul id="activityList" class="list"></ul>
+      </section>
+    </section>
+
+    <div id="toast" class="toast hidden"></div>
+  </main>
+
+  <script src="app.js"></script>
+</body>
+</html>

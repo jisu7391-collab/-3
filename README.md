@@ -1,35 +1,4 @@
-# 꼬미 AI 비서 서버 — 배포용 저장소
-
-`kkomi-assistant-android/server/` 의 배포 사본입니다. **비밀값은 이 저장소에 없습니다**(모두 호스팅 환경변수/시크릿으로 주입).
-이 저장소는 Render 무료 Web Service(Docker) 가 코드를 받아 빌드하는 용도로 쓰입니다.
-
-## 배포 대상
-
-| 항목 | 값 |
-|---|---|
-| 호스팅 | Render — Free Web Service (Docker, Singapore) |
-| 헬스 체크 | `GET /health` → 200 |
-| 포트 | Render 가 주는 `$PORT` (Dockerfile 이 그대로 사용) |
-| 필요한 환경변수 | `GEMINI_API_KEY`(필수), `ADMIN_KEY`(선택), `GOOGLE_PLAY_PACKAGE_NAME`(선택) |
-| DB | 컨테이너 내부 `kkomi.db` (무료 플랜은 재시작 시 초기화) |
-
-## 무료 플랜의 한계 (알고 쓸 것)
-
-- 15분 무트래픽이면 잠들고, 다음 요청에 약 1분 콜드스타트가 있습니다.
-- 파일시스템이 휘발성이라 재시작·재배포 때 SQLite(`kkomi.db`)가 초기화됩니다. 계정·크레딧을 오래 보관하려면 PostgreSQL 로 옮기고 `kkomi_db.py` 의 `connect()` 를 교체하세요.
-
-## 코드 갱신 방법
-
-```bash
-# 로컬(작업 환경)에서 이 저장소로 푸시 → Render 대시보드에서 Manual Deploy
-git push origin main
-```
-
-Dockerfile 이 `app.py`·`kkomi_db.py` 만 이미지에 넣습니다.
-
----
-
-# 꼬미 AI 비서 — 운영 서버 (운영 정산용)
+# Ai꼬쪼미 — 운영 서버 (v4.0.0)
 
 앱(`kkomi-assistant-android`)의 AI 대화를 처리하는 백엔드입니다.
 **앱에는 AI 키를 넣지 않습니다.** 서버가 가진 키로 호출하고, 앱은 계정·크레딧만 씁니다.
@@ -273,3 +242,29 @@ AI 전환이나 재시도 중에 **예약·문자·이메일·캘린더·원격 
 - Docker 이미지는 `PORT`(HF Spaces 기본 7860, Render 는 주입값)를 그대로 받습니다.
 - Hugging Face Docker Space 용 메타데이터·안내: `server/deploy/huggingface-space/README.md`.
 - Space Secrets 에 `GEMINI_API_KEY`(+선택 `DEEPSEEK_API_KEY`, `ADMIN_KEY`)를 넣고 `/health` 200 을 확인하세요.
+
+## v4.0.0 추가분 (통합 에이전트 엔진 · 브라우저 · 웹 대시보드)
+
+기존 `/api/auth/*`, `/api/ai/generate`, `/api/ai/providers`, `/api/admin/*`, `/api/telephony/*` 는 그대로 유지합니다.
+
+| 기능 | 엔드포인트 |
+|---|---|
+| 도구 목록 | `GET /api/agent/tools` |
+| 계획 생성·조회·실행·취소 | `POST/GET /api/agent/plans`, `GET /api/agent/plans/{id}`, `POST .../run`, `POST .../cancel` |
+| 긴급 정지 | `POST /api/agent/stop` |
+| 승인 대기함 | `GET /api/agent/approvals`, `POST /api/agent/approvals/{id}/decide` (`approve|deny|later`, scope `once|type|always`) |
+| 장기 기억 | `GET/POST /api/agent/memories`, `PATCH/DELETE /api/agent/memories/{id}` |
+| 활동 로그 | `GET /api/agent/activity` |
+| 스케줄 | `GET/POST /api/agent/schedules`, `PATCH/DELETE /api/agent/schedules/{id}`, `POST /api/agent/tick` |
+| 브라우저(Playwright) | `POST /api/agent/browser/action`, `GET /api/agent/browser/screenshot`, `POST .../handoff`, `POST .../resume` |
+| PC 브리지 경유 | `POST /api/agent/pc/command` |
+| 결과물 | `GET /api/agent/artifacts/{id}` |
+| 웹 대시보드 | `GET /web/` (루트 `/` 도 대시보드로 연결) |
+
+- 승인 게이트는 서버에서 강제합니다(결제·메일·예약·파일 삭제·긴급 정지 + 위험 키워드).
+- 유형 자동 승인 규칙은 24시간 뒤 만료됩니다. `BLOCKED` 성격의 요청은 승인 대상으로 만들지 않습니다.
+- 실제 결제·예약·메일은 `KKOMI_PAYMENT_ENDPOINT` / `KKOMI_BOOKING_ENDPOINT` / `SMTP_HOST` 가 없으면 `not_configured` 를 돌려줍니다(가짜 성공 없음).
+- 브라우저 세션은 사용자별로 분리되며 최대 4개까지 동시에 엽니다. 사설 IP·메타데이터 주소·자격증명 URL 은 차단합니다(`KKOMI_BROWSER_ALLOW_LOCAL=1` 은 로컬 테스트 전용).
+- `/health` 응답에 `version: "4.0.0"`, `agent: true`, `web_ui: "/web/"` 가 추가되었습니다.
+- 테스트: `python3 agent_test.py`(104), `python3 browser_agent_test.py`(40, Playwright Chromium 필요), `python3 smoke_test.py`(기존 호환).
+- Dockerfile 은 `playwright install --with-deps chromium` 을 포함합니다(무료 소형 플랜에서는 메모리가 부족할 수 있음).
