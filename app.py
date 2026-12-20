@@ -98,6 +98,20 @@ ALERT_DEDUPE_SEC = int(os.getenv("ALERT_DEDUPE_SEC", "600"))
 # 멱등성 응답 보관 시간(초) — 이 안의 같은 키는 다시 실행하지 않고 보관한 응답을 돌려준다.
 IDEMPOTENCY_TTL_SEC = int(os.getenv("IDEMPOTENCY_TTL_SEC", "3600"))
 
+# --- v3.1.0: 서버 자동 전화 발신(선택) ---
+# 단말의 일반 앱은 통화 오디오를 직접 주입할 수 없으므로, 완전 자동 음성 발신은 서버에서
+# Twilio 같은 전화 API 를 통해 처리한다. 환경변수가 없으면 정직하게 503 으로 안내한다.
+TWILIO_ACCOUNT_SID = os.getenv("TWILIO_ACCOUNT_SID", "").strip()
+TWILIO_AUTH_TOKEN = os.getenv("TWILIO_AUTH_TOKEN", "").strip()
+TWILIO_FROM_NUMBER = (os.getenv("TWILIO_FROM_NUMBER", "") or os.getenv("TWILIO_FROM", "")).strip()
+PROVIDER_LABELS = {
+    "gemini": "Google Gemini",
+    "deepseek": "DeepSeek",
+    "groq": "Groq",
+    "openrouter": "OpenRouter",
+    "mistral": "Mistral",
+}
+
 # 상품 ID → (지급 크레딧, 구독 여부) — 앱의 5종 요금제와 같은 값
 PRODUCTS: Dict[str, tuple] = {
     "kkomi_credits_100": (100, False),
@@ -676,6 +690,7 @@ async def ai_generate(
     grounding: bool = False,
     has_images: bool = False,
     gemini_first: bool = False,
+    preferred_provider: str = "",
 ) -> dict:
     """우선순위대로 시도하고, 실패하면 다음 공급자로 자동 폴백한다(사용자에게는 조용히).
 
@@ -690,6 +705,13 @@ async def ai_generate(
         # 이미지 없이 has_images 만 참인 호출은 일반 대화로 처리한다(잘못된 라우팅 방지).
         has_images = False
     plan = ai_plan(has_images=has_images, gemini_first=gemini_first)
+    pref = (preferred_provider or "").strip().lower()[:32]
+    if pref and pref != "auto" and pref not in PROVIDER_LABELS:
+        pref = ""
+    if pref and pref != "auto":
+        # 사용자가 고른 공급자를 1순위로 올린다(없으면 서버 기본 순서). 실패하면 다음 공급자로 자동 전환.
+        # 원본 plan 을 제자리에서 정렬하지 않고 새 리스트를 만든다(다른 요청과 공유될 여지 차단).
+        plan = sorted(plan, key=lambda s: 0 if (s.get("provider") or "").lower() == pref else 1)
     if not plan:
         reason = (
             "서버에 이미지 분석이 가능한 모델 키가 없습니다(비전 지원 모델 필요)."
@@ -789,7 +811,7 @@ async def lifespan(_: FastAPI):
     yield
 
 
-app = FastAPI(title="Kkomi AI Assistant Server", version="2.2.0", lifespan=lifespan)
+app = FastAPI(title="Kkomi AI Assistant Server", version="3.1.0", lifespan=lifespan)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
@@ -906,6 +928,8 @@ class GenerateRequest(BaseModel):
     images: List[str] = []
     # 같은 요청이 두 번 실행되지 않도록 앱이 만든 키(선택)
     idempotency_key: str = ""
+    # v3.1.0: 사용자가 고른 우선 AI 공급자("auto" 또는 공급자 id, 선택)
+    preferred_provider: str = ""
 
 
 
@@ -1035,7 +1059,13 @@ async def generate(req: GenerateRequest, user: sqlite3.Row = Depends(current_use
         )
 
     started = time.time()
-    result = await ai_generate(contents, temperature=0.7, max_tokens=2048, has_images=has_images)
+    result = await ai_generate(
+        contents,
+        temperature=0.7,
+        max_tokens=2048,
+        has_images=has_images,
+        preferred_provider=req.preferred_provider,
+    )
     reply = result["text"] if result["ok"] else ""
     model_used = result["model"] if result["ok"] else (req.model or "")
     status = "ok" if result["ok"] else "failed"
@@ -1560,6 +1590,59 @@ def get_task(task_id: str, user: sqlite3.Row = Depends(current_user)):
     return {"task": task_row_to_dict(row)}
 
 
+@app.get("/api/ai/providers")
+def ai_providers(user: sqlite3.Row = Depends(current_user)):
+    """앱의 멀티 AI 연결 화면에 보여 줄 공급자 목록(키 값은 절대 내보내지 않는다)."""
+    plan = ai_plan()
+    seen: List[dict] = []
+    for step in plan:
+        pid = step["provider"]
+        if any(p["id"] == pid for p in seen):
+            continue
+        seen.append(
+            {
+                "id": pid,
+                "label": PROVIDER_LABELS.get(pid, pid),
+                "configured": True,
+                "order": len(seen) + 1,
+                "model": step["model"],
+                "note": "깊은 생각 모드" if step.get("thinking") else "",
+            }
+        )
+    # 구현돼 있으나 키가 없는 공급자도 정직하게 configured=false 로 알려 준다.
+    supported = [
+        ("gemini", bool(GEMINI_API_KEY), GEMINI_MODEL_DEFAULT),
+        ("deepseek", bool(DEEPSEEK_API_KEY), DEEPSEEK_PRIMARY_MODEL),
+        ("groq", bool(GROQ_API_KEY), GROQ_MODEL),
+        ("openrouter", bool(OPENROUTER_API_KEY), OPENROUTER_MODEL),
+        ("mistral", bool(MISTRAL_API_KEY), MISTRAL_MODEL),
+    ]
+    for pid, configured, model in supported:
+        if any(p["id"] == pid for p in seen):
+            continue
+        seen.append(
+            {
+                "id": pid,
+                "label": PROVIDER_LABELS.get(pid, pid),
+                "configured": configured,
+                "order": 99,
+                "model": model if configured else "",
+                "note": "서버 키 없음",
+            }
+        )
+    active_id = next((p["id"] for p in seen if p.get("configured")), "")
+    return {
+        "providers": seen,
+        "active": active_id,
+        "auto_fallback": True,
+        "note": (
+            "무료 한도·혼잡 오류가 나면 사용자에게 알리지 않고 다음 AI로 자동 전환합니다."
+            if active_id
+            else "서버에 설정된 AI 공급자 키가 없습니다."
+        ),
+    }
+
+
 @app.post("/api/web/search")
 async def web_search(req: SearchRequest, user: sqlite3.Row = Depends(current_user)):
     """사이트 검색(구글 그라운딩) — 서버 키로 실행하고 출처를 돌려준다."""
@@ -1586,6 +1669,59 @@ async def shopping_compare(req: ShoppingRequest, user: sqlite3.Row = Depends(cur
         "prices": result,
         "links": shopping_links(product),
     }
+
+
+@app.get("/api/telephony/status")
+def telephony_status(user: sqlite3.Row = Depends(current_user)):
+    configured = bool(TWILIO_ACCOUNT_SID and TWILIO_AUTH_TOKEN and TWILIO_FROM_NUMBER)
+    return {
+        "configured": configured,
+        "provider": "twilio" if configured else "",
+        "mode": "server_auto" if configured else "device_only",
+        "note": (
+            "서버 자동 발신이 설정되었습니다."
+            if configured
+            else "서버 자동 발신(Twilio) 환경변수가 없습니다. 이 앱은 단말 전화(다이얼/발신)로 연결합니다."
+        ),
+    }
+
+
+class TelephonyCallRequest(BaseModel):
+    to: str
+    script: str = ""
+
+
+@app.post("/api/telephony/call")
+async def telephony_call(req: TelephonyCallRequest, user: sqlite3.Row = Depends(current_user)):
+    """서버 자동 발신(선택). Twilio 환경변수가 있을 때만 실제로 거는 척 하지 않고 호출한다."""
+    to = (req.to or "").strip()
+    if not to.startswith("+") or not to[1:].replace(" ", "").isdigit():
+        raise HTTPException(status_code=400, detail="국제 형식(+8210...)의 전화번호가 필요합니다.")
+    if not (TWILIO_ACCOUNT_SID and TWILIO_AUTH_TOKEN and TWILIO_FROM_NUMBER):
+        raise HTTPException(
+            status_code=503,
+            detail="서버 자동 전화 발신이 설정되지 않았습니다. 단말 전화로 연결해 주세요.",
+        )
+    script = (req.script or "").strip()[:500] or "안녕하세요. 꼬미 AI 비서의 안내 전화입니다."
+    twiml = (
+        "<Response><Say language=\"ko-KR\">"
+        + script.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+        + "</Say></Response>"
+    )
+    url = f"https://api.twilio.com/2010-04-01/Accounts/{TWILIO_ACCOUNT_SID}/Calls.json"
+    try:
+        async with httpx.AsyncClient(timeout=20) as client:
+            resp = await client.post(
+                url,
+                auth=(TWILIO_ACCOUNT_SID, TWILIO_AUTH_TOKEN),
+                data={"From": TWILIO_FROM_NUMBER, "To": to, "Twiml": twiml},
+            )
+    except Exception:
+        raise HTTPException(status_code=502, detail="전화 발신 서비스에 연결하지 못했습니다.")
+    if resp.status_code >= 300:
+        raise HTTPException(status_code=502, detail="전화 발신 요청이 거절되었습니다.")
+    data = resp.json() if resp.headers.get("content-type", "").startswith("application/json") else {}
+    return {"ok": True, "sid": data.get("sid", ""), "status": data.get("status", "queued")}
 
 
 @app.get("/health")

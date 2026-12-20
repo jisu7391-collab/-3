@@ -1,0 +1,5 @@
+__pycache__/
+*.pyc
+.env
+kkomi.db
+admin_key.txt
